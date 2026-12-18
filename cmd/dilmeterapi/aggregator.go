@@ -351,7 +351,7 @@ func (a *Aggregator) ProcessPacket(p *packet.GamePacket) {
 		return
 	}
 
-	if p.Op == opcodeCombatAction {
+	if p.Op == opcodeCombatAction || p.Op == packet.CombatActionPackV2 {
 		a.processCombatAction(p)
 	}
 	if p.Op == opcodeEffect {

@@ -2,8 +2,14 @@ package packet
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
 	"fmt"
+	"math"
 )
+
+const CombatActionPackV2 = 0x7936
 
 type CombatActionPackPacket struct {
 	Id                 uint64 // packet target id
@@ -159,65 +165,58 @@ func ParseCombatActionPackPacket(p *GamePacket) (*CombatActionPackPacket, error)
 		}
 
 		subPacketBuf := msg[1].Data().([]byte)
+		modern := p.Op == CombatActionPackV2
+		if modern && (msg[0].Type() != MessageElemTypeInt || msg[0].Data().(uint32) != uint32(len(subPacketBuf))) {
+			return nil, fmt.Errorf("combat action %d: invalid length", i)
+		}
 		msg = msg[2:]
-
 		op, id, subMsg, err := GamePacketBodyReader(bytes.NewReader(subPacketBuf))
-		if err != nil {
-			logger.Println("GamePacketBodyReader failed:", err)
-			continue
+		if err == nil && modern && op != 0x7924 {
+			err = fmt.Errorf("unexpected action opcode %#x", op)
 		}
-
-		_, _ = op, id
-
-		// logger.Printf("sub packet id %x op %x", id, op)
-		// for i, msg := range subMsg {
-		// 	logger.Println("* msg", i, msg.Type(), msg.String())
-		// }
-
-		subPacket, err := parseCombatActionPacket(id, subMsg)
+		var subPacket *CombatActionPacket
+		if err == nil {
+			subPacket, err = parseCombatActionPacket(id, subMsg, modern)
+		}
 		if err != nil {
-			logger.Println("parseCombatActionPacket failed:", err)
-
-			for j, msg := range subMsg {
-				logger.Println("* msg", j, msg.Type(), msg.String())
+			if modern {
+				return nil, fmt.Errorf("combat action %d: %w", i, err)
 			}
-
+			logger.Println("parseCombatActionPacket failed:", err)
 			continue
 		}
-
 		v.SubPackets = append(v.SubPackets, subPacket)
 	}
 
 	return v, nil
 }
 
-func parseCombatActionPacket(id uint64, msg Message) (*CombatActionPacket, error) {
-	origMsg := msg
+func parseCombatActionPacket(id uint64, msg Message, modern bool) (*CombatActionPacket, error) {
 
 	if len(msg) < 7 {
 		return nil, fmt.Errorf("parseCombatActionPacket: packet too short: %d", len(msg))
 	}
 
 	if msg[0].Type() != MessageElemTypeInt {
-		return nil, fmt.Errorf("parseCombatActionPacket: combatActionId has unexpected type %v", msg[1].Type())
+		return nil, fmt.Errorf("parseCombatActionPacket: combatActionId has unexpected type %v", msg[0].Type())
 	}
 	if msg[1].Type() != MessageElemTypeLong {
-		return nil, fmt.Errorf("parseCombatActionPacket: entityId has unexpected type %v", msg[2].Type())
+		return nil, fmt.Errorf("parseCombatActionPacket: entityId has unexpected type %v", msg[1].Type())
 	}
 	if msg[2].Type() != MessageElemTypeByte {
-		return nil, fmt.Errorf("parseCombatActionPacket: type has unexpected type %v", msg[3].Type())
+		return nil, fmt.Errorf("parseCombatActionPacket: type has unexpected type %v", msg[2].Type())
 	}
 	if msg[3].Type() != MessageElemTypeShort {
-		return nil, fmt.Errorf("parseCombatActionPacket: stun has unexpected type %v", msg[4].Type())
+		return nil, fmt.Errorf("parseCombatActionPacket: stun has unexpected type %v", msg[3].Type())
 	}
 	if msg[4].Type() != MessageElemTypeShort {
-		return nil, fmt.Errorf("parseCombatActionPacket: skillId has unexpected type %v", msg[5].Type())
+		return nil, fmt.Errorf("parseCombatActionPacket: skillId has unexpected type %v", msg[4].Type())
 	}
 	if msg[5].Type() != MessageElemTypeShort {
-		return nil, fmt.Errorf("parseCombatActionPacket: subSkillId has unexpected type %v", msg[6].Type())
+		return nil, fmt.Errorf("parseCombatActionPacket: subSkillId has unexpected type %v", msg[5].Type())
 	}
 	if msg[6].Type() != MessageElemTypeShort {
-		return nil, fmt.Errorf("parseCombatActionPacket: unk1 has unexpected type %v", msg[7].Type())
+		return nil, fmt.Errorf("parseCombatActionPacket: unk1 has unexpected type %v", msg[6].Type())
 	}
 
 	combatActionId := msg[0].Data().(uint32)
@@ -287,92 +286,122 @@ func parseCombatActionPacket(id uint64, msg Message) (*CombatActionPacket, error
 
 		msg = msg[7:]
 
-		if (options & CombatActionAttackerOptionsUseEffect) != 0 {
-			if len(msg) >= 1 && msg[0].Type() == MessageElemTypeLong {
-				// prop id?
-				msg = msg[1:]
-
-				_ = origMsg
-				// for i, v := range origMsg {
-				// 	logger.Println("* msg", i, v.Type(), v.String())
-				// }
-			}
+		if (options&CombatActionAttackerOptionsUseEffect != 0 || modern && options&8 != 0) && len(msg) > 0 && msg[0].Type() == MessageElemTypeLong {
+			msg = msg[1:]
 		}
 	}
-
-	if (ttype & CombatActionTypeTakeHit) != 0 {
-		if len(msg) < 4 {
-			return nil, fmt.Errorf("parseCombatActionPacket: hit has too few elements")
+	if ttype&CombatActionTypeTakeHit != 0 {
+		if len(msg) == 0 || msg[0].Type() != MessageElemTypeInt {
+			return nil, fmt.Errorf("missing hit options")
 		}
-		if msg[0].Type() != MessageElemTypeInt {
-			return nil, fmt.Errorf("parseCombatActionPacket: hit options has unexpected type %v", msg[0].Type())
+		v.Hit = &CombatActionPacketHitInfo{Options: CombatActionHitOptions(msg[0].Data().(uint32))}
+		if err := v.Hit.readHit(msg[1:], modern); err != nil {
+			return nil, err
 		}
-		if msg[1].Type() != MessageElemTypeFloat {
-			return nil, fmt.Errorf("parseCombatActionPacket: hit damage has unexpected type %v", msg[1].Type())
-		}
-		if msg[2].Type() != MessageElemTypeFloat {
-			return nil, fmt.Errorf("parseCombatActionPacket: hit wound has unexpected type %v", msg[2].Type())
-		}
-		if msg[3].Type() != MessageElemTypeInt {
-			return nil, fmt.Errorf("parseCombatActionPacket: hit manaDamage has unexpected type %v", msg[3].Type())
-		}
-
-		options := CombatActionHitOptions(msg[0].Data().(uint32))
-		damage := msg[1].Data().(float32)
-		wound := msg[2].Data().(float32)
-		manaDamage := msg[3].Data().(uint32)
-
-		v.Hit = &CombatActionPacketHitInfo{
-			Options:    options,
-			Damage:     damage,
-			Wound:      wound,
-			ManaDamage: manaDamage,
-		}
-
-		msg = msg[4:]
-
-		if len(msg) >= 2 {
-			// unk1, unk2
-			msg = msg[2:]
-		}
-
-		if len(msg) >= 2 {
-			// x dist, y dist
-			msg = msg[2:]
-		}
-
-		if (options&CombatActionHitOptionsMultiHit) != 0 && len(msg) >= 4 {
-			// hit count, unk2, unk3, unk4
-			msg = msg[4:]
-		}
-
-		if len(msg) >= 5 {
-			// effect flags, delay, attacker id, unk3, attacker id
-			if msg[2].Type() == MessageElemTypeLong {
-				v.Hit.AttackerId = msg[2].Data().(uint64)
-			} else if msg[4].Type() == MessageElemTypeLong {
-				v.Hit.AttackerId = msg[4].Data().(uint64)
-			}
-			msg = msg[5:]
-		}
-
-		_ = msg
 	}
-
-	/*
-		if len(msg) > 0 {
-			logger.Println("ttype ", ttype)
-			if v.Attacker != nil {
-				logger.Println("attacker options", v.Attacker.Options)
-			}
-			if v.Hit != nil {
-				logger.Println("hit options", v.Hit.Options)
-			}
-			for i, msg := range msg {
-				logger.Println("* msg", i, msg.Type(), msg.String())
-			}
-		}
-	*/
-
 	return v, nil
+}
+
+func hasFields(m Message, types ...MessageElemType) bool {
+	if len(m) < len(types) {
+		return false
+	}
+	for i, t := range types {
+		if m[i].Type() != t {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *CombatActionPacketHitInfo) readHit(m Message, modern bool) error {
+	const (
+		b = MessageElemTypeByte
+		f = MessageElemTypeFloat
+		i = MessageElemTypeInt
+		l = MessageElemTypeLong
+	)
+	var selector uint8
+	if modern {
+		if !hasFields(m, b) {
+			return fmt.Errorf("missing damage selector")
+		}
+		selector = m[0].Data().(uint8)
+		m = m[1:]
+	}
+	switch selector {
+	case 0:
+		if !hasFields(m, f, f, i) {
+			return fmt.Errorf("invalid clear damage fields")
+		}
+		h.Damage = m[0].Data().(float32)
+		h.Wound = m[1].Data().(float32)
+		h.ManaDamage = m[2].Data().(uint32)
+		m = m[3:]
+	case 1:
+		if !hasFields(m, i, MessageElemTypeBin) || m[0].Data().(uint32) != 32 {
+			return fmt.Errorf("invalid encrypted damage header")
+		}
+		if err := h.decodeAmounts(m[1].Data().([]byte)); err != nil {
+			return err
+		}
+		m = m[2:]
+	default:
+		return fmt.Errorf("unknown damage selector %d", selector)
+	}
+	if modern {
+		if !hasFields(m, i, f, f) {
+			return fmt.Errorf("missing knockback fields")
+		}
+		m = m[3:]
+		if hasFields(m, f, f, i) {
+			m = m[3:]
+		}
+	} else if len(m) >= 4 {
+		m = m[4:]
+	} else {
+		return nil
+	}
+	if h.Options&CombatActionHitOptionsMultiHit != 0 {
+		if modern && !hasFields(m, i, i, i, i) {
+			return fmt.Errorf("invalid multi-hit fields")
+		}
+		if len(m) < 4 {
+			return nil
+		}
+		m = m[4:]
+	}
+	if modern && !hasFields(m, b, i, l, i, l, b) {
+		return fmt.Errorf("invalid hit effect fields")
+	}
+	if len(m) >= 5 {
+		if m[2].Type() == l {
+			h.AttackerId = m[2].Data().(uint64)
+		} else if m[4].Type() == l {
+			h.AttackerId = m[4].Data().(uint64)
+		}
+	}
+	return nil
+}
+
+func (h *CombatActionPacketHitInfo) decodeAmounts(data []byte) error {
+	if len(data) != 32 {
+		return fmt.Errorf("invalid damage block length")
+	}
+	const key = "D4E2A7B93F1C6D0E8A5B2C4F7E9A1B3C"
+	iv := [aes.BlockSize]byte{0xb8, 0x0c, 0xe7, 0x5f, 0x2c, 0xd2, 0x08, 0xa3, 0x4d, 0xc2, 0x38, 0x77, 0xc9, 0x21, 0x8e, 0x3c}
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		return err
+	}
+	// Each target starts a new CBC chain. The remaining 20 bytes are reserved.
+	var plain [32]byte
+	cipher.NewCBCDecrypter(block, iv[:]).CryptBlocks(plain[:], data)
+	damage := math.Float32frombits(binary.LittleEndian.Uint32(plain[:]))
+	wound := math.Float32frombits(binary.LittleEndian.Uint32(plain[4:]))
+	if [20]byte(plain[12:]) != [20]byte{} || !(damage >= 0 && damage <= math.MaxFloat32 && wound >= 0 && wound <= math.MaxFloat32) {
+		return fmt.Errorf("invalid damage payload")
+	}
+	h.Damage, h.Wound, h.ManaDamage = damage, wound, binary.LittleEndian.Uint32(plain[8:])
+	return nil
 }

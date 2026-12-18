@@ -419,7 +419,7 @@ func (t *eventPublisher) logPacketAsEvent(p *packet.GamePacket) {
 	var events []iEvent
 
 	switch p.Op {
-	case opcodeCombatAction:
+	case opcodeCombatAction, packet.CombatActionPackV2:
 		var pack *packet.CombatActionPackPacket
 		pack, err = packet.ParseCombatActionPackPacket(p)
 		if err != nil {
